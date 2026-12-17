@@ -17,22 +17,25 @@ RUN microdnf install -y \
 	iproute \
 	logrotate \
 	cronie && microdnf clean all
-# eMudhra compromise (JDK-8395690 / CVE-2026-114820): blocklist all emSign roots
-RUN set -e; CA_PATTERN='emsign'; \
-    awk -v pat="$CA_PATTERN" ' \
-      /^# / { name = substr($0, 3); keep = (tolower(name) ~ pat) } \
-      keep && /BEGIN CERTIFICATE/ { gsub(/[^A-Za-z0-9._-]+/, "_", name); out = "/etc/pki/ca-trust/source/blocklist/" name ".pem" } \
-      out { print > out } \
-      /END CERTIFICATE/ { if (out) close(out); out = "" }' \
-      /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem \
-      /etc/pki/ca-trust/extracted/pem/email-ca-bundle.pem \
-      /etc/pki/ca-trust/extracted/pem/objsign-ca-bundle.pem; \
+# eMudhra compromise (JDK-8395690 / CVE-2026-114820): remove all emSign roots.
+# Blocklisting is not enough: the certs stay on disk (source bundle, blocklist dir,
+# openssl trust bundle) and image scanners still flag them. Strip them from the
+# p11-kit source bundle and re-extract so no copy remains anywhere.
+RUN set -e; SRC=/usr/share/pki/ca-trust-source/ca-bundle.trust.p11-kit; \
+    before=$(grep -c '^\[p11-kit-object-v1\]' "$SRC"); \
+    awk 'function flush() { if (tolower(buf) !~ /\nlabel: "[^"]*emsign/) printf "%s", buf; buf = "" } \
+      /^\[p11-kit-object-v1\]$/ { flush() } { buf = buf "\n" $0 } END { flush(); print "" }' "$SRC" \
+      | sed '1{/^$/d}' > "$SRC.new"; \
+    after=$(grep -c '^\[p11-kit-object-v1\]' "$SRC.new"); \
+    echo "p11-kit objects: $before -> $after"; \
+    if [ "$after" -ge "$before" ] || [ "$after" -le $((before / 2)) ]; then \
+      echo "ERROR: unexpected p11-kit object count" >&2; exit 1; \
+    fi; \
+    mv "$SRC.new" "$SRC"; \
+    rm -f /etc/pki/ca-trust/source/blocklist/*emSign* /etc/pki/ca-trust/source/blocklist/*emsign*; \
     update-ca-trust extract; \
-    if command -v keytool >/dev/null; then \
-      keytool -list -cacerts -storepass changeit \
-        | sed -n -E 's/, [A-Z][a-z]{2} [0-9]{1,2}, [0-9]{4}, trustedCertEntry, *$//p' \
-        | grep -iE "$CA_PATTERN" \
-        | while IFS= read -r a; do keytool -delete -cacerts -storepass changeit -alias "$a"; done; \
+    if grep -rli emsign /usr/share/pki /etc/pki || find /usr/share/pki /etc/pki -iname '*emsign*' | grep .; then \
+      echo "ERROR: emSign certificates still present" >&2; exit 1; \
     fi
 
 RUN usermod -u ${USER_ID} ftp
